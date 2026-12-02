@@ -33,15 +33,29 @@ const adicionar = async (req, res) => {
 };
 
 const listar = async (req, res) => {
-    const flashcards = await prisma.flashcard.findMany({
-        include: {
-            conteudo: true
-        }
-    });
+    try {
+        const flashcards = await prisma.flashcard.findMany({
+            include: {
+                conteudo: {
+                    include: {
+                        materia: true
+                    }
+                }
+            },
+            orderBy: {
+                ordem: "asc"
+            }
+        });
 
-    res.status(200).json(flashcards);
+        res.status(200).json(flashcards);
+
+    } catch (erro) {
+        res.status(500).json({
+            erro: "Erro ao listar flashcards."
+        });
+    }
+    
 };
-
 const buscar = async (req, res) => {
     const { id } = req.params;
 

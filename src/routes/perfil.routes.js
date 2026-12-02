@@ -1,8 +1,10 @@
-const express = require('express');
+
+const express = require("express");
 const router = express.Router();
-const perfilController = require('../controller/perfil.controller');
 
+const { autenticarToken } = require("../middlewares/auth.middleware");
+const perfilController = require("../controller/perfil.controller");
 
-router.get('/:id', perfilController.buscarPerfil);
+router.get("/", autenticarToken, perfilController.buscarPerfil);
 
 module.exports = router;

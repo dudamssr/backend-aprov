@@ -2,8 +2,27 @@
 const prisma = require("../data/prisma");
 const jwt = require("jsonwebtoken");
 const bcrypt = require("bcrypt");
+const crypto = require("crypto");
+const { OAuth2Client } = require("google-auth-library");
 
-const SECRET_KEY = process.env.JWT_SECRET || "DudaeLiviaQueens";
+const googleClient = new OAuth2Client(process.env.GOOGLE_CLIENT_ID);
+
+// GERAR JWT
+const gerarToken = (usuario) => {
+    if (!process.env.JWT_SECRET) {
+        throw new Error("JWT_SECRET não configurado no .env");
+    }
+
+    return jwt.sign(
+        {
+            id: usuario.id,
+            email: usuario.email,
+            tipo: usuario.tipo
+        },
+        process.env.JWT_SECRET,
+        { expiresIn: "8h" }
+    );
+};
 
 // CADASTRAR USUÁRIO
 const adicionar = async (req, res) => {
@@ -16,8 +35,10 @@ const adicionar = async (req, res) => {
             });
         }
 
+        const emailNormalizado = email.trim().toLowerCase();
+
         const usuarioExiste = await prisma.usuario.findUnique({
-            where: { email }
+            where: { email: emailNormalizado }
         });
 
         if (usuarioExiste) {
@@ -31,7 +52,7 @@ const adicionar = async (req, res) => {
         const novoUsuario = await prisma.usuario.create({
             data: {
                 nome,
-                email,
+                email: emailNormalizado,
                 senha: senhaHash,
                 tipo: tipo ? tipo.toUpperCase() : "ALUNO"
             },
@@ -58,7 +79,7 @@ const adicionar = async (req, res) => {
     }
 };
 
-// LOGIN
+// LOGIN TRADICIONAL
 const login = async (req, res) => {
     try {
         const { email, senha } = req.body;
@@ -69,8 +90,10 @@ const login = async (req, res) => {
             });
         }
 
+        const emailNormalizado = email.trim().toLowerCase();
+
         const usuario = await prisma.usuario.findUnique({
-            where: { email }
+            where: { email: emailNormalizado }
         });
 
         if (!usuario) {
@@ -90,21 +113,19 @@ const login = async (req, res) => {
             });
         }
 
-        const token = jwt.sign(
-            {
-                id: usuario.id,
-                email: usuario.email,
-                tipo: usuario.tipo
-            },
-            SECRET_KEY,
-            { expiresIn: "8h" }
-        );
+        const dadosUsuario = {
+            id: usuario.id,
+            nome: usuario.nome,
+            email: usuario.email,
+            tipo: usuario.tipo,
+            dataCadastro: usuario.dataCadastro
+        };
 
-        delete usuario.senha;
+        const token = gerarToken(usuario);
 
         return res.status(200).json({
             mensagem: "Login realizado com sucesso!",
-            usuario,
+            usuario: dadosUsuario,
             token
         });
 
@@ -113,6 +134,138 @@ const login = async (req, res) => {
 
         return res.status(500).json({
             erro: "Erro interno no servidor ao realizar login."
+        });
+    }
+};
+
+// LOGIN COM GOOGLE
+const loginGoogle = async (req, res) => {
+    try {
+        const { credential } = req.body;
+
+        if (!credential) {
+            return res.status(400).json({
+                erro: "Token do Google não informado."
+            });
+        }
+
+        if (!process.env.GOOGLE_CLIENT_ID) {
+            console.error("GOOGLE_CLIENT_ID não configurado.");
+
+            return res.status(500).json({
+                erro: "Autenticação Google não configurada no servidor."
+            });
+        }
+
+        // VALIDAR TOKEN DO GOOGLE
+        const ticket = await googleClient.verifyIdToken({
+            idToken: credential,
+            audience: process.env.GOOGLE_CLIENT_ID
+        });
+
+        const dadosGoogle = ticket.getPayload();
+
+        if (
+            !dadosGoogle ||
+            !dadosGoogle.email ||
+            dadosGoogle.email_verified !== true
+        ) {
+            return res.status(401).json({
+                erro: "Não foi possível validar sua conta Google."
+            });
+        }
+
+        const email = dadosGoogle.email.trim().toLowerCase();
+        const nome = dadosGoogle.name || email.split("@")[0];
+
+        // PROCURAR USUÁRIO NO BANCO
+        let usuario = await prisma.usuario.findUnique({
+            where: { email }
+        });
+
+        // CADASTRAR AUTOMATICAMENTE NO PRIMEIRO ACESSO
+        if (!usuario) {
+            const senhaAleatoria = crypto
+                .randomBytes(32)
+                .toString("hex");
+
+            const senhaHash = await bcrypt.hash(
+                senhaAleatoria,
+                10
+            );
+
+            try {
+                usuario = await prisma.usuario.create({
+                    data: {
+                        nome,
+                        email,
+                        senha: senhaHash,
+                        tipo: "ALUNO"
+                    }
+                });
+
+            } catch (erroCadastro) {
+                // Evita erro caso dois primeiros acessos
+                // aconteçam simultaneamente.
+                if (erroCadastro.code !== "P2002") {
+                    throw erroCadastro;
+                }
+
+                usuario = await prisma.usuario.findUnique({
+                    where: { email }
+                });
+
+                if (!usuario) {
+                    throw erroCadastro;
+                }
+            }
+        }
+
+        // GERAR O MESMO JWT DO LOGIN TRADICIONAL
+        const token = gerarToken(usuario);
+
+        const dadosUsuario = {
+            id: usuario.id,
+            nome: usuario.nome,
+            email: usuario.email,
+            tipo: usuario.tipo,
+            dataCadastro: usuario.dataCadastro
+        };
+
+        return res.status(200).json({
+            mensagem: "Login com Google realizado com sucesso!",
+            usuario: dadosUsuario,
+            token
+        });
+
+    } catch (erro) {
+        console.error("Erro no login com Google:", erro);
+
+        if (
+            erro.name === "Error" &&
+            (
+                erro.message.includes("Wrong number of segments") ||
+                erro.message.includes("Token used too late") ||
+                erro.message.includes("Invalid token") ||
+                erro.message.includes("Wrong recipient")
+            )
+        ) {
+            return res.status(401).json({
+                erro: "Token do Google inválido ou expirado."
+            });
+        }
+
+        if (
+            erro.message &&
+            erro.message.includes("JWT_SECRET")
+        ) {
+            return res.status(500).json({
+                erro: "Configuração de autenticação do servidor inválida."
+            });
+        }
+
+        return res.status(401).json({
+            erro: "Não foi possível realizar o login com Google."
         });
     }
 };
@@ -205,7 +358,10 @@ const atualizar = async (req, res) => {
         const dadosAtualizacao = {};
 
         if (nome) dadosAtualizacao.nome = nome;
-        if (email) dadosAtualizacao.email = email;
+
+        if (email) {
+            dadosAtualizacao.email = email.trim().toLowerCase();
+        }
 
         if (senha) {
             dadosAtualizacao.senha = await bcrypt.hash(senha, 10);
@@ -282,6 +438,7 @@ const excluir = async (req, res) => {
 module.exports = {
     adicionar,
     login,
+    loginGoogle,
     listar,
     buscar,
     atualizar,
